@@ -19,7 +19,7 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 from arcee import install, voice_local  # noqa: E402
 from arcee.app import diagnostics  # noqa: E402
 from arcee.app.voice_group import set_wake_word  # noqa: E402
-from arcee.app.wake_training import WakeTrainer  # noqa: E402
+from arcee.app.wake_training import VoiceEnroller  # noqa: E402
 from arcee.browser.setup import EXTENSION_DIR  # noqa: E402
 from arcee.keys import KEYS, keyring  # noqa: E402
 
@@ -44,7 +44,7 @@ class SetupDialog(Adw.Dialog):
         self._on_done = on_done
         self._settings = settings
         self._saved = saved
-        self._trainer: WakeTrainer | None = None
+        self._trainer: VoiceEnroller | None = None
         self._nav = Adw.NavigationView()
         self.set_child(self._nav)
         self._steps = [
@@ -293,7 +293,7 @@ class SetupDialog(Adw.Dialog):
         stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         off = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
         state = Gtk.Label(
-            label="Off. Turning it on downloads 7 MB of voice models from sherpa-onnx on "
+            label="Off. Turning it on downloads a 1 MB voice detector from sherpa-onnx on "
             "GitHub. You can skip this and turn it on later in Arcee's settings.",
             wrap=True,
             justify=Gtk.Justification.CENTER,
@@ -306,7 +306,7 @@ class SetupDialog(Adw.Dialog):
         progress = Gtk.ProgressBar(visible=False, width_request=240, halign=Gtk.Align.CENTER)
         for child in (state, turn_on, progress):
             off.append(child)
-        self._trainer = WakeTrainer(self._run, icon=False)
+        self._trainer = VoiceEnroller(self._run, icon=False)
         stack.add_named(off, "off")
         stack.add_named(self._trainer, "train")
         status.set_child(stack)
@@ -315,7 +315,7 @@ class SetupDialog(Adw.Dialog):
             # Room for the trainer: the page's icon small, its words short.
             status.add_css_class("compact")
             status.set_description(
-                "Everyone says it a little differently, so Arcee learns how you do."
+                "Optional: enrol your voice so only you wake Arcee. Skip it if you like."
             )
             stack.set_visible_child_name("train")
 

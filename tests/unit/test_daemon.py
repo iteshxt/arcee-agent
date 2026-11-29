@@ -316,10 +316,11 @@ async def test_waking_without_a_request_says_so(bus_address: str) -> None:
     service_bus.disconnect()
 
 
-async def test_training_holds_the_wake_word_then_it_takes_up_what_was_trained(
+async def test_enrolling_holds_the_wake_word_then_it_takes_up_who_was_enrolled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from arcee import daemon, wake_match
+    from arcee import daemon, voice_match
+    from arcee.settings import Settings
     from arcee.voice_local import WakeListener
 
     service = AgentService(FakeRunner(), transcriber=FakeTranscriber())  # pyright: ignore[reportArgumentType]
@@ -327,21 +328,33 @@ async def test_training_holds_the_wake_word_then_it_takes_up_what_was_trained(
         on_wake=lambda: None, on_request=lambda _pcm: None, on_stop=lambda: None
     )
     service.wake = listener
-    trained = wake_match.Trained([[[1.0]]], 0.2)
-    monkeypatch.setattr(wake_match, "load", lambda: trained)
+    enrolled = voice_match.Voices({"Itesh": voice_match.Person("Itesh", [1.0])})
+    monkeypatch.setattr(voice_match, "load", lambda path=None: enrolled)
+    monkeypatch.setattr("arcee.settings.load", lambda: Settings(voice_match=True))
 
     service.HoldWake(True)
     assert listener.paused
-    assert listener.trained is None
+    assert not listener.voice_match
 
     service.HoldWake(False)
     assert not listener.paused
-    assert listener.trained is trained
+    assert listener.voices is enrolled
+    assert listener.voice_match
 
     monkeypatch.setattr(daemon, "HOLD_WAKE_S", 0.05)
     service.HoldWake(True)  # and nothing says it is done: it comes back by itself
     await asyncio.sleep(0.15)
     assert not listener.paused
+
+
+def test_what_is_not_a_request() -> None:
+    from arcee.daemon import not_a_request
+
+    assert not_a_request("What time is it?") == ""
+    assert not_a_request("open chrome") == ""
+    assert not_a_request("Thank you.")  # Whisper's favourite on noise
+    assert not_a_request("...")
+    assert not_a_request(" ".join(["word"] * 60))  # someone talking, not asking
 
 
 @pytest.mark.parametrize(
@@ -467,30 +480,19 @@ async def test_a_question_is_answered_by_voice(bus_address: str) -> None:
     service_bus.disconnect()
 
 
-@pytest.mark.parametrize(
-    ("said", "learned"),
-    [("Open Chrome.", [True]), ("", [False]), ("Arcee, stop.", [False])],
-)
-async def test_a_wake_is_learned_only_when_a_real_request_follows(
-    said: str, learned: list[bool]
-) -> None:
-    class Wake:
-        def __init__(self) -> None:
-            self.learned: list[bool] = []
-
-        def learn(self, meant: bool) -> None:
-            self.learned.append(meant)
-
+@pytest.mark.parametrize(("said", "runs"), [("Open Chrome.", True), ("Thank you.", False)])
+async def test_what_whisper_makes_of_noise_after_a_wake_runs_nothing(said: str, runs: bool) -> None:
     transcriber = FakeTranscriber()
     transcriber.text = said
     service = AgentService(FakeRunner(), transcriber=transcriber)  # pyright: ignore[reportArgumentType]
-    wake = Wake()
-    service.wake = wake  # pyright: ignore[reportAttributeAccessIssue]
-    service.Heard = lambda payload: payload  # type: ignore[method-assign]
+    heard: list[str] = []
+    service.Heard = heard.append  # type: ignore[method-assign]
 
-    await service._hear(b"pcm" if said else b"", woken=True)  # pyright: ignore[reportPrivateUsage]
+    await service._hear(b"pcm", woken=True)  # pyright: ignore[reportPrivateUsage]
 
-    assert wake.learned == learned
+    assert (service._task is not None) is runs  # pyright: ignore[reportPrivateUsage]
+    if not runs:
+        assert "error" in json.loads(heard[-1])
     if service._task is not None:  # pyright: ignore[reportPrivateUsage]
         service._task.cancel()  # pyright: ignore[reportPrivateUsage]
 

@@ -337,7 +337,8 @@ class ArceeWindow(Adw.ApplicationWindow):
         self._settings.listen = saved.listen
         self._settings.always_allow = saved.always_allow
         # Saved by Settings → Voice at once.
-        self._settings.learn_wakes = saved.learn_wakes
+        self._settings.voice_match = saved.voice_match
+        self._settings.keep_wakes = saved.keep_wakes
         self._settings.speak_replies = saved.speak_replies
         self._settings.voice = saved.voice
         save(self._settings)
