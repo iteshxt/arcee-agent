@@ -3,6 +3,7 @@
     uv run python training/wake/own_voice.py record desk    # read the lines shown
     uv run python training/wake/own_voice.py split desk     # cut the take into clips
     uv run python training/wake/own_voice.py eval [HEADS_DIR]
+    (heads from tune.py are measured on the clips tune.py held out, nothing else)
 
 A session is one continuous recording in one place (say desk, room, noisy): the lines
 are shown one at a time; say each, then press Enter for the next ("r" + Enter: that one
@@ -293,6 +294,12 @@ def evaluate(heads: Path | None) -> None:
                 source = wake_model.DATA / "features.npz"
             link.symlink_to(source.resolve())
     model = wake_model.WakeModel(data)
+    # Heads tuned on your voice (tune.py) are measured only on what they never heard.
+    only: set[str] | None = None
+    talk_from = 0.0
+    if heads is not None and (heads / "heldout.json").exists():
+        held = json.loads((heads / "heldout.json").read_text())
+        only, talk_from = set(held["clips"]), float(held["talk_from"])
     want = {"hey": "hey_arcee", "stop": "arcee_stop"}
     talk_seconds, talk_fired = 0.0, []
     missed, fired = [], []
@@ -301,7 +308,15 @@ def evaluate(heads: Path | None) -> None:
         session = labels.parent
         for line in labels.read_text().splitlines():
             x = json.loads(line)
+            if (
+                only is not None
+                and x["kind"] != "talk"
+                and f"{session.name}/{x['file']}" not in only
+            ):
+                continue
             audio = read_wav(session / "clips" / x["file"])
+            if x["kind"] == "talk":
+                audio = audio[int(len(audio) * talk_from) :]
             heard, top = wake_model.scan(np.concatenate([audio, np.zeros(RATE, np.float32)]), model)
             phrases = {h.phrase for h in heard}
             where = f"{session.name}/{x['file']} {x['text']!r}"
@@ -322,6 +337,7 @@ def evaluate(heads: Path | None) -> None:
     if not counts["hey"][1]:
         raise SystemExit(f"no clips yet in {ROOT}: record and split a session first")
     report = {
+        "measured_on": "held-out clips only" if only is not None else "every clip",
         "thresholds": {n: h.threshold for n, h in model.heads.items()},
         "hey_arcee_heard": f"{counts['hey'][0]}/{counts['hey'][1]}",
         "arcee_stop_heard": f"{counts['stop'][0]}/{counts['stop'][1]}",
