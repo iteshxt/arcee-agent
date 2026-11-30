@@ -1,7 +1,7 @@
 # 0015. Voice in two tiers: the wake word here (sherpa-onnx), the request on Groq
 
 Date: 2026-11-03
-Status: accepted; amended 2026-11-03 (two tiers, no local speech-to-text; training)
+Status: accepted; amended 2026-11-03 (two tiers, no local speech-to-text; training); the wake word superseded by 0021 (2026-11-29)
 
 ## Context
 

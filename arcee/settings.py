@@ -42,11 +42,12 @@ class Settings:
     # Listen for "hey Arcee" (decision 0015): the wake word here, the request to Groq.
     # Off until the user turns it on.
     listen: bool = False
-    # Keep a "hey Arcee" the user went on to use as a sample of the wake word too, when
-    # it is as close to the training as the samples are to each other. Off by default
-    # (2026-11-08): while false wakes still came, it pulled the wake word toward ordinary
-    # speech. Settings → Voice turns it on.
-    learn_wakes: bool = False
+    # Voice match (decision 0021): only the voices enrolled (voice_match) wake Arcee.
+    # On once someone is enrolled; Settings → Voice turns it off.
+    voice_match: bool = False
+    # Keep the sound of each wake (and of refused ones) on this computer, to judge the
+    # wake word by (`arcee-cli wake-log`). Off by default.
+    keep_wakes: bool = False
     # Say the answer to a spoken request aloud, and its questions (decision 0019), with
     # a voice made on this computer. Off until the user turns it on (it downloads it).
     speak_replies: bool = False
@@ -90,7 +91,8 @@ def load(path: Path | None = None) -> Settings:
         extension_turned_on=raw.get("extension_turned_on") is True,
         memory=raw.get("memory") is not False,
         listen=raw.get("listen") is True,
-        learn_wakes=raw.get("learn_wakes") is True,
+        voice_match=raw.get("voice_match") is True,
+        keep_wakes=raw.get("keep_wakes") is True,
         speak_replies=raw.get("speak_replies") is True,
         voice=voice if isinstance(voice, str) and voice else "Luna",
         personal_to_cloud=sharing if sharing in SHARINGS else "ask",
@@ -118,15 +120,6 @@ def save_listen(on: bool, path: Path | None = None) -> None:
     settings = load(path)
     if settings.listen != on:
         settings.listen = on
-        save(settings, path)
-
-
-def save_learn_wakes(on: bool, path: Path | None = None) -> None:
-    """Only "Learn from your wakes", the rest as saved: arceed reads it as it learns, and
-    reloads the wake word (with or without what it learned) when told to."""
-    settings = load(path)
-    if settings.learn_wakes != on:
-        settings.learn_wakes = on
         save(settings, path)
 
 

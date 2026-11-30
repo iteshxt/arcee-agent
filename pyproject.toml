@@ -11,6 +11,7 @@ dependencies = [
     "dbus-fast>=2.44",
     "httpx>=0.28.1",
     "json-repair>=0.64.2",
+    "numpy>=2.3",
     "pillow>=12",
     "pydantic>=2.14.1",
     "sherpa-onnx>=2.0.1",

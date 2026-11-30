@@ -75,15 +75,17 @@ def test_listening_is_switched_alone(tmp_path: Path) -> None:
     assert saved.memory is False  # what the app holds is not touched
 
 
-def test_learning_from_wakes_is_off_until_switched_on_alone(tmp_path: Path) -> None:
-    from arcee.settings import save_learn_wakes
+def test_voice_match_and_kept_wakes_are_off_until_switched_on_alone(tmp_path: Path) -> None:
+    from arcee.settings import save_settings
 
     path = tmp_path / "settings.json"
-    assert not load(path).learn_wakes  # no settings yet
+    assert not load(path).voice_match  # no settings yet
     save(Settings(listen=True, core="local"), path)
-    assert not load(path).learn_wakes  # saved before there was such a setting
-    save_learn_wakes(True, path)
+    assert not load(path).voice_match  # saved before there was such a setting
+    assert not load(path).keep_wakes
+    save_settings(path, voice_match=True, keep_wakes=True)
     saved = load(path)
-    assert saved.learn_wakes
+    assert saved.voice_match
+    assert saved.keep_wakes
     assert saved.listen  # the rest as it was
     assert saved.core == "local"

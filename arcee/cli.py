@@ -560,22 +560,34 @@ async def browser_reload() -> int:
     return 0
 
 
-async def voice_test(seconds: float, file: str | None) -> int:
-    """Record (or read) a few seconds and show what tier one hears: speech, words, wake."""
+def _read_audio(path: Path) -> Any:
+    """A 16 kHz mono 16-bit WAV as samples at 16-bit scale."""
     import wave
 
-    from arcee import voice_local, wake_match
+    import numpy as np
+
+    with wave.open(str(path)) as w:
+        if (w.getframerate(), w.getsampwidth(), w.getnchannels()) != (16000, 2, 1):
+            raise ValueError(
+                f"{path}: give 16 kHz mono 16-bit WAV (ffmpeg -i IN -ar 16000 -ac 1 OUT.wav)"
+            )
+        return np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32)
+
+
+async def voice_test(seconds: float, file: str | None, words: bool) -> int:
+    """Record (or read) a few seconds and show what the wake word model hears in it."""
+    import wave
+
+    import numpy as np
+
+    from arcee import voice_local, wake_model
     from arcee.voice import RECORD_COMMAND, Transcriber, VoiceError
 
-    if missing := voice_local.missing():
-        print(f"voice models not downloaded: {', '.join(m.name for m in missing)}")
-        return 2
     saved = data_dir() / "voice-test.wav"
     if file:
-        with wave.open(file) as w:
-            pcm = w.readframes(w.getnframes())
+        audio = _read_audio(Path(file))
     else:
-        print(f'Recording {seconds:g} s: say "Hey Arcee" three times, with a pause between...')
+        print(f'Recording {seconds:g} s: say "Hey Arcee" a few times, with a pause between...')
         process = await asyncio.create_subprocess_exec(
             *RECORD_COMMAND, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
         )
@@ -589,84 +601,56 @@ async def voice_test(seconds: float, file: str | None) -> int:
             w.setframerate(16000)
             w.writeframes(pcm)
         print(f"saved: {saved} (stays on this computer)")
-    samples = voice_local.samples(pcm)
-
-    # Speech: what the VAD cut out, and what Whisper hears in each piece.
-    vad = voice_local.make_vad()
-    pieces: list[list[float]] = []
-    for start in range(0, len(samples), voice_local.FRAME):
-        vad.accept_waveform(samples[start : start + voice_local.FRAME])
-        while not vad.empty():
-            pieces.append(list(vad.front.samples))
-            vad.pop()
-    vad.flush()
-    while not vad.empty():
-        pieces.append(list(vad.front.samples))
-        vad.pop()
-    print(f"\nspeech: {len(pieces)} piece(s) heard")
-    transcriber = Transcriber()
-    for n, piece in enumerate(pieces, 1):
-        try:
-            words = await transcriber.transcribe(voice_local._pcm(piece))  # pyright: ignore[reportPrivateUsage]
-        except VoiceError as exc:
-            words = f"(not transcribed: {exc})"
-        print(f"  {n}. {len(piece) / 16000:.1f} s: {words!r}")
-
-    # The wake word: each spelling, at the listener's sensitivity and lower ones.
-    print(
-        "\nwake word (times heard, by spelling and threshold; the listener uses "
-        f"{voice_local.THRESHOLD}):"
-    )
-    lines = [line for line in voice_local.KEYWORDS.splitlines() if "@HEY_ARCEE" in line]
-    for line in lines:
-        tokens = line.split(" @")[0]
-        counts: list[str] = []
-        for threshold in (voice_local.THRESHOLD, 0.15, 0.1, 0.06):
-            spotter = voice_local.make_spotter(f"{tokens} :1.5 #{threshold} @HIT\n")
-            stream = spotter.create_stream()
-            hits = 0
-            for start in range(0, len(samples) + 8000, voice_local.FRAME):
-                piece = samples[start : start + voice_local.FRAME] or [0.0] * voice_local.FRAME
-                stream.accept_waveform(16000, piece)
-                while spotter.is_ready(stream):
-                    spotter.decode_stream(stream)
-                    if spotter.get_result(stream):
-                        hits += 1
-                        spotter.reset_stream(stream)
-            counts.append(f"{threshold}: {hits}")
-        print(f"  {tokens:24} " + "   ".join(counts))
-    voice_local.make_spotter()  # the listener's own keywords file back as it was
-    if (trained := wake_match.load()) is not None:
-        heard = wake_match.log_mel(voice_local.Cleaner(voice_local.make_denoiser()).whole(samples))
-        closest = min(
-            trained.closest(wake_match.normalise(heard[i : i + wake_match.WINDOW]))
-            for i in range(0, max(1, len(heard) - wake_match.WINDOW + 1), 8)
-        )
-        verdict = "wakes" if closest <= trained.threshold else "does not wake"
+        audio = np.frombuffer(pcm, np.int16).astype(np.float32)
+    model = wake_model.WakeModel()
+    heard, top = wake_model.scan(audio, model)
+    print()
+    for name, head in model.heads.items():
         print(
-            f"\nyour trained wake word: closest {closest:.3f} "
-            f"(wakes at {trained.threshold:.3f} or less): {verdict}"
+            f"{name}: highest {top[name]:.2f} "
+            f"(heard at {head.threshold:.2f}, {head.patience} steps in a row)"
         )
+    for h in heard:
+        print(f"  {h.seconds:6.2f} s  {h.phrase}  {h.score:.2f}")
+    if not heard:
+        print("  heard nothing")
+    if words and not voice_local.missing():
+        vad = voice_local.make_vad()
+        samples = (audio / 32768).tolist()
+        pieces: list[list[float]] = []
+        for start in range(0, len(samples), voice_local.FRAME):
+            vad.accept_waveform(samples[start : start + voice_local.FRAME])
+            while not vad.empty():
+                pieces.append(list(vad.front.samples))
+                vad.pop()
+        transcriber = Transcriber()
+        print(f"\nwords (Groq's Whisper), {len(pieces)} piece(s):")
+        for n, piece in enumerate(pieces, 1):
+            try:
+                text = await transcriber.transcribe(voice_local._pcm(piece))  # pyright: ignore[reportPrivateUsage]
+            except VoiceError as exc:
+                text = f"(not transcribed: {exc})"
+            print(f"  {n}. {len(piece) / 16000:.1f} s: {text!r}")
     return 0
 
 
-# A voice this loud is clipped by the mic: distorted, it no longer sounds like the
-# samples the wake word was trained on.
+# A voice this loud is clipped by the mic: distorted, it is heard less well.
 CLIPPING: Final = 0.95
 
 
 async def voice_watch(words: bool) -> int:
-    """The listener's judgement of each thing it hears, live: loudness, how near the
-    wake word and "Arcee stop", the verdict, and (with words) what Whisper heard."""
+    """The listener's judgement of each thing it hears, live: loudness, the wake word
+    model's scores, the verdict, and (with words) what Whisper heard."""
     from datetime import datetime
 
-    from arcee import voice_local, wake_match
+    from arcee import voice_local, wake_model
     from arcee.voice import Transcriber, VoiceError
 
     if missing := voice_local.missing():
         print(f"voice models not downloaded: {', '.join(m.name for m in missing)}")
         return 2
-    trained = wake_match.load()
+    heads = wake_model.WakeModel().heads
+    hey, stop = heads["hey_arcee"], heads["arcee_stop"]
     transcriber = Transcriber() if words else None
     pending: set[asyncio.Task[None]] = set()
 
@@ -694,13 +678,12 @@ async def voice_watch(words: bool) -> int:
         if b.kind == "noise":
             print(f"{stamp()}  sound, not speech  {loud}", flush=True)
             return
-        verdict = {"wake": "WAKE", "stop": "STOP", "speech": "no"}[b.kind]
-        near = ""
-        if trained is not None:
-            near = f"  wake {b.wake:.3f} (≤ {trained.threshold:.3f})"
-            if trained.stops:
-                near += f"  stop {b.stop:.3f} (≤ {trained.stop_threshold:.3f})"
-        print(f"{stamp()}  speech {b.seconds:.1f} s  {loud}{near}  → {verdict}", flush=True)
+        verdict = {"wake": "WAKE", "stop": "STOP", "speech": "no", "refused": f"refused: {b.why}"}[
+            b.kind
+        ]
+        scores = f"  hey {b.wake:.2f} (≥ {hey.threshold:.2f})"
+        scores += f"  stop {b.stop:.2f} (≥ {stop.threshold:.2f})"
+        print(f"{stamp()}  speech {b.seconds:.1f} s  {loud}{scores}  → {verdict}", flush=True)
         later("heard:", b.pcm)
 
     listener = voice_local.WakeListener(
@@ -713,20 +696,13 @@ async def voice_watch(words: bool) -> int:
         on_burst=burst,
     )
     print("Watching the microphone (Ctrl+C to stop). Say “Hey Arcee” as you normally would.")
-    if trained is None:
-        print("No trained wake word: only the general keyword spotter listens.")
-    else:
-        print(
-            f"Trained: wakes at a distance ≤ {trained.threshold:.3f}; "
-            + ("“Arcee stop” trained." if trained.stops else "“Arcee stop” not trained.")
-        )
     if words:
         print("What is heard goes to Groq's Whisper to show the words (--no-words: it does not).")
     print("arceed's own listening is paused meanwhile, so nothing runs.\n")
 
     async def hold() -> None:
         while True:  # arceed lets go of a hold after 3 minutes: renew it
-            await wake_match.hold_wake(True)
+            await voice_local.hold_wake(True)
             await asyncio.sleep(60)
 
     holding = asyncio.ensure_future(hold())
@@ -738,61 +714,124 @@ async def voice_watch(words: bool) -> int:
         print(f"the listener stopped: {exc}")
     finally:
         holding.cancel()
-        await wake_match.hold_wake(False)
+        await voice_local.hold_wake(False)
         for task in pending:
             task.cancel()
     return 0
 
 
-async def voice_train(forget: bool) -> int:
-    """Train the wake word on the user's voice: three "Hey Arcee"s, two "Arcee stop"s
-    and a sentence."""
-    from arcee import voice_local, wake_match
+async def voice_enroll(name: str, forget: bool) -> int:
+    """Voice match: enrol `name`'s voice (four "Hey Arcee"s), so only enrolled voices
+    wake Arcee; or forget them."""
+    import numpy as np
+
+    from arcee import voice_local, voice_match, wake_model
+    from arcee.settings import load as load_settings
+    from arcee.settings import save_settings
     from arcee.voice import VoiceError
 
     if forget:
-        wake_match.forget()
-        await wake_match.hold_wake(False)  # arceed takes it up
-        print("Forgotten: the wake word is heard by the general model only.")
+        voice_match.forget(name)
+        if not voice_match.load():
+            save_settings(voice_match=False)
+        await voice_local.hold_wake(False)  # arceed takes it up
+        print(
+            f"Forgotten: {name}."
+            + ("" if voice_match.load() else " Voice match is off: anyone's voice wakes Arcee.")
+        )
         return 0
-    if missing := voice_local.missing():
-        print(f"Downloading {', '.join(m.name for m in missing)}...")
-        await voice_local.download_missing()
+    needed = [m for m in (*voice_local.MODELS, voice_match.SPEAKER) if not voice_local.installed(m)]
+    if needed:
+        print(f"Downloading {', '.join(f'{m.name} ({m.size_mb} MB)' for m in needed)}...")
+        for model in needed:
+            await voice_local.download(model)
     vad = voice_local.make_vad()
-    print("Training “Hey Arcee” on your voice. Speak as you normally would, from where")
-    print("you usually sit. (Arcee stops listening for it until this is done.)\n")
-    await wake_match.hold_wake(True)
+    model = wake_model.WakeModel()
+    print(f"Enrolling {name}'s voice. Say “Hey Arcee” as you normally would, from where")
+    print("you usually sit. (Arcee stops listening until this is done.)\n")
+    await voice_local.hold_wake(True)
     try:
-        samples: list[list[float]] = []
-        for n in range(1, wake_match.SAMPLES + 1):
-            print(f"  {n}/{wake_match.SAMPLES}  say “Hey Arcee”... ", end="", flush=True)
-            samples.append(await voice_local.record_phrase(vad=vad))
-            print(f"got it ({len(samples[-1]) / 16000:.1f} s)")
-        stops: list[list[float]] = []
-        for n in range(1, wake_match.STOP_SAMPLES + 1):
-            print(f"  {n}/{wake_match.STOP_SAMPLES}  say “Arcee stop”... ", end="", flush=True)
-            stops.append(await voice_local.record_phrase(vad=vad))
-            print(f"got it ({len(stops[-1]) / 16000:.1f} s)")
-        print("\n  Now an ordinary sentence, for example “Hey, what's the weather like")
-        print("  today?”... ", end="", flush=True)
-        other = await voice_local.record_phrase(vad=vad)
-        print("got it\n")
-        training = voice_local.train(samples, other, stops)
+        phrases: list[list[float]] = []
+        for n in range(1, voice_match.SAMPLES + 1):
+            print(f"  {n}/{voice_match.SAMPLES}  say “Hey Arcee”... ", end="", flush=True)
+            phrase = await voice_local.record_phrase(vad=vad)
+            _, top = wake_model.scan(np.array(phrase, np.float32) * 32767, model)
+            heard = top["hey_arcee"] >= model.heads["hey_arcee"].threshold
+            print(
+                f"got it ({len(phrase) / 16000:.1f} s; the wake word model "
+                f"{'heard it' if heard else 'missed it'}: {top['hey_arcee']:.2f})"
+            )
+            phrases.append(phrase)
+        person = await asyncio.to_thread(voice_match.Verifier().enroll, name, phrases)
     except VoiceError as exc:
-        print(f"\nNot trained: {exc}. Run it again to retry.")
-        await wake_match.hold_wake(False)
+        print(f"\nNot enrolled: {exc}. Run it again to retry.")
+        await voice_local.hold_wake(False)
         return 1
-    wake_match.save(training.trained)
-    await wake_match.hold_wake(False)  # arceed hears it from now on
+    voices = voice_match.load()
+    voices.people[name] = person
+    voice_match.save(voices)
+    if not load_settings().voice_match:
+        save_settings(voice_match=True)
+    await voice_local.hold_wake(False)  # arceed takes it up
+    print(f"\nEnrolled {name}: their voice wakes Arcee at {person.threshold:.2f} or closer.")
     print(
-        f"Trained. Your samples were {training.spread:.3f} apart; the sentence came to "
-        f"{training.other:.3f}; it wakes at {training.trained.threshold:.3f} or closer."
+        f"Voice match is on; enrolled: {', '.join(voices.people)}. "
+        f"Kept: voiceprints only, in {voice_match.voices_path()}"
     )
-    print(
-        f"“Arcee stop”: {training.stop_spread:.3f} apart; it stops at "
-        f"{training.trained.stop_threshold:.3f} or closer."
-    )
-    print("Kept: the sound of the samples (not the audio), in", wake_match.trained_path())
+    return 0
+
+
+async def wake_eval(paths: list[str], positive: bool) -> int:
+    """Measure the wake word on recordings: false wakes an hour on audio without the
+    phrase, or (--positive) how many recordings of the phrase it hears."""
+    from arcee import wake_model
+
+    files = [
+        f
+        for p in map(Path, paths)
+        for f in ([p] if p.is_file() else sorted(p.rglob("*")))
+        if f.suffix.lower() in (".wav", ".flac")
+    ]
+    if not files:
+        print("no .wav files")
+        return 2
+    model = wake_model.WakeModel()
+    seconds, counts, heard_files = 0.0, dict.fromkeys(model.heads, 0), 0
+    for f in files:
+        audio = _read_audio(f)
+        seconds += len(audio) / 16000
+        heard, _ = wake_model.scan(audio, model)
+        for h in heard:
+            counts[h.phrase] += 1
+        heard_files += any(h.phrase == "hey_arcee" for h in heard)
+    hours = seconds / 3600
+    print(f"{len(files)} files, {hours:.2f} h")
+    if positive:
+        print(
+            f"hey_arcee heard in {heard_files} of {len(files)} "
+            f"({100 * heard_files / len(files):.1f}%)"
+        )
+    else:
+        for name, n in counts.items():
+            print(f"{name}: {n} false wakes, {n / max(hours, 1e-9):.2f} an hour")
+    return 0
+
+
+def wake_log(limit: int) -> int:
+    """The wakes kept (Settings → Voice, "Keep the sound of wakes"): when, score, voice,
+    verdict; their sound is in the same folder."""
+    from arcee.voice_local import wakes_dir
+
+    path = wakes_dir() / "wakes.jsonl"
+    if not path.exists():
+        print("No wakes kept. Turn on Settings → Voice → Keep the sound of wakes.")
+        return 0
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()][-limit:]
+    for row in rows:
+        verdict = "woke" if row.get("accepted") else f"refused ({row.get('why')})"
+        who = f" {row['who']}" if row.get("who") else ""
+        print(f"{row['id']}  {row['score']:.2f} (≥ {row['threshold']:.2f}){who}  {verdict}")
+    print(f"\n{len(rows)} shown; the sound of each is {wakes_dir()}/<id>.wav")
     return 0
 
 
@@ -894,6 +933,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     voice_cmd.add_argument("--seconds", type=float, default=10.0)
     voice_cmd.add_argument("--file", help="analyse this recording (16 kHz mono WAV) instead")
+    voice_cmd.add_argument("--words", action="store_true", help="also show Groq's Whisper's words")
 
     watch_cmd = sub.add_parser(
         "voice-watch", help="show live what the wake-word listener hears, until Ctrl+C"
@@ -902,8 +942,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--no-words", action="store_true", help="do not send what is heard to Groq's Whisper"
     )
 
-    train_cmd = sub.add_parser("voice-train", help='train "Hey Arcee" to your voice')
-    train_cmd.add_argument("--forget", action="store_true", help="forget the trained wake word")
+    enroll_cmd = sub.add_parser("voice-enroll", help="voice match: only enrolled voices wake Arcee")
+    enroll_cmd.add_argument("name", nargs="?", default="me", help="whose voice (default: me)")
+    enroll_cmd.add_argument("--forget", action="store_true", help="forget this voice")
+
+    eval_wake = sub.add_parser("wake-eval", help="measure the wake word on recordings")
+    eval_wake.add_argument("paths", nargs="+", help="16 kHz mono .wav files or folders")
+    eval_wake.add_argument("--positive", action="store_true", help="the recordings say “Hey Arcee”")
+
+    log_wake = sub.add_parser("wake-log", help="the wakes kept, with their scores and verdicts")
+    log_wake.add_argument("--limit", type=int, default=50)
 
     days_cmd = sub.add_parser(
         "memory-days", help="write the summaries of past days and weeks (memory)"
@@ -992,10 +1040,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return asyncio.run(browser_reload())
         if args.command == "voice-watch":
             return asyncio.run(voice_watch(not args.no_words))
-        if args.command == "voice-train":
-            return asyncio.run(voice_train(args.forget))
+        if args.command == "voice-enroll":
+            return asyncio.run(voice_enroll(args.name, args.forget))
+        if args.command == "wake-eval":
+            return asyncio.run(wake_eval(args.paths, args.positive))
+        if args.command == "wake-log":
+            return wake_log(args.limit)
         if args.command == "voice-test":
-            return asyncio.run(voice_test(args.seconds, args.file))
+            return asyncio.run(voice_test(args.seconds, args.file, args.words))
         if args.command == "memory-days":
             return asyncio.run(memory_days(args.core, _host(args.host)))
         if args.command == "memory-learn":

@@ -218,6 +218,59 @@ def is_stop(text: str) -> bool:
     return bool(STOP_WORDS.match(re.sub(r"[^\w\s']", " ", text).strip()))
 
 
+# What Whisper writes for music, noise or a breath, not anyone's words.
+_HALLUCINATIONS: Final = frozenset(
+    {
+        "thank you",
+        "thanks",
+        "thank you very much",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "subscribe",
+        "you",
+        "bye",
+        "bye bye",
+        "music",
+        "applause",
+        "laughter",
+        "silence",
+        "subtitles by the amara org community",
+        "so",
+        "okay",
+        "ok",
+        "um",
+        "uh",
+        "hmm",
+        "mm",
+        "huh",
+        "oh",
+        "ah",
+        "yeah",
+        "hi",
+        "hey",
+        "hello",
+        "what",
+        "the",
+        "i",
+        "and",
+    }
+)
+# A request is a sentence or two; more is someone talking, not asking (decision 0021).
+LONGEST_REQUEST_WORDS: Final = 45
+
+
+def not_a_request(text: str) -> str:
+    """Why words heard after the wake word are not a request to run ("" when they
+    are): what Whisper makes of noise or music, a filler, or a long stretch of talk."""
+    words = re.sub(r"[^\w\s']", " ", text.lower()).split()
+    if not words or " ".join(words) in _HALLUCINATIONS:
+        return "That did not sound like a request."
+    if len(words) > LONGEST_REQUEST_WORDS:
+        return "That sounded like talk, not a request: say “Hey Arcee” and ask."
+    return ""
+
+
 # A spoken answer to a question on screen ("yes", "go ahead", "the second one").
 YES: Final = re.compile(
     r"^(yes|yeah|yep|yup|sure|ok(ay)?|go ahead|allow|do it|please do|of course|fine|"
@@ -305,6 +358,14 @@ def spoken_answer(
     return text.strip()
 
 
+async def media_playing() -> bool:
+    """Whether music or video is playing (any MPRIS player): a wake then has to be
+    surer (decision 0021), as Alexa does not wake for its name in an advert."""
+    from arcee.tools.media import Players
+
+    return any(player.status == "Playing" for player in await Players().list())
+
+
 async def keep_listening(service: AgentService) -> None:
     """Run the wake-word listener for as long as arceed runs, again after a failure."""
     while True:
@@ -314,6 +375,7 @@ async def keep_listening(service: AgentService) -> None:
             on_stop=service.on_stop,
             on_level=service.Level,
         )
+        listener.media_playing = media_playing
         service.wake = listener
         try:
             await listener.run()
@@ -482,14 +544,14 @@ class AgentService(ServiceInterface):
 
     @method()
     def HoldWake(self, hold: DBusBool) -> None:
-        """Stop hearing the wake word (while it is trained), or hear it again."""
+        """Stop hearing the wake word (while a voice is enrolled), or hear it again."""
         if self._held is not None:
             self._held.cancel()
             self._held = None
         if self.wake is not None:
             self.wake.paused = hold
             if not hold:
-                self.wake.reload()  # what was trained meanwhile
+                self.wake.reload()  # who was enrolled meanwhile
         if hold:
             self._held = asyncio.get_running_loop().call_later(
                 HOLD_WAKE_S, lambda: self.HoldWake(False)
@@ -726,10 +788,6 @@ class AgentService(ServiceInterface):
             )
         text = heard.get("text", "").strip()
         unanswered = bool(self._asked) and not text  # nothing heard while a question waits
-        if woken and self.wake is not None:
-            # Words that were not a stop: the wake that led to them was meant, and its
-            # "hey Arcee" is learned (decision 0015). Nothing heard: it is not.
-            self.wake.learn(bool(text) and not is_stop(text))
         if text and is_stop(text):
             heard = {"error": "Stopped." if self._stop_task() else "Nothing to stop."}
             text = ""
@@ -752,6 +810,11 @@ class AgentService(ServiceInterface):
             text = ""
         elif text and self.busy:
             heard = {"error": f"Still working on: {self._request}. Say “Arcee stop” first."}
+            text = ""
+        elif text and woken and (why := not_a_request(text)):
+            # A false wake heard someone else, or music: nothing runs (decision 0021).
+            log.info("not a request after the wake word (%d words): not run", len(text.split()))
+            heard = {"error": why}
             text = ""
         self.Heard(json.dumps(heard))
         if unanswered and self._asked:  # listen once more for it
