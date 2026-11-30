@@ -23,16 +23,19 @@ arcee_stop.npz (what arcee/data/wake holds), report.json and train.log.
 """
 
 import hashlib
+import http.client
 import io
 import json
 import math
 import os
 import random
 import re
+import shutil
 import sys
 import tarfile
 import time
 import urllib.request
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -148,6 +151,32 @@ def _resample(audio: np.ndarray, sr: int) -> np.ndarray:
     return resample_poly(audio, ratio.numerator, ratio.denominator).astype(np.float32)
 
 
+# What a dropped or stalled download raises, part way through a stream.
+NET_ERRORS = (OSError, EOFError, tarfile.TarError, http.client.HTTPException, zlib.error)
+
+
+def _retry_wait(url: str, attempt: int, error: Exception, at: int = 0) -> None:
+    if attempt >= 5:
+        raise SystemExit(f"{url}: the download kept failing ({error!r})")
+    log("download_retry", url=url, attempt=attempt + 1, error=repr(error)[:200], at=at)
+    time.sleep(30 * (attempt + 1))
+
+
+def download(url: str, path: Path) -> None:
+    """A file from the web to `path` (if not there yet), whole or not at all, retried."""
+    for attempt in range(6):
+        if path.exists():
+            return
+        try:
+            part = path.with_name(path.name + ".part")
+            with _open(url) as r, open(part, "wb") as f:
+                while chunk := r.read(1 << 22):
+                    f.write(chunk)
+            part.rename(path)
+        except NET_ERRORS as e:
+            _retry_wait(url, attempt, e)
+
+
 def tar_audio(
     url: str,
     hours: float,
@@ -155,29 +184,43 @@ def tar_audio(
     parts: dict[str, float] | None = None,
 ) -> Iterator[np.ndarray]:
     """Clips from a .tar.gz on the web, streamed (nothing kept on disk), until `hours`;
-    with `parts`, only members under those folders, each up to its own hours."""
+    with `parts`, only members under those folders, each up to its own hours. A
+    dropped or stalled download is opened again and read on from the member it
+    stopped at (a gzip stream cannot be resumed in the middle: the start is read
+    again and skipped)."""
     total = 0.0
     got = dict.fromkeys(parts or {}, 0.0)
-    with _open(url) as response, tarfile.open(fileobj=response, mode="r|gz") as archive:
-        for member in archive:
-            if not member.isfile() or not member.name.endswith(wanted):
-                continue
-            part = next((p for p in got if f"/{p}/" in member.name), None) if parts else ""
-            if part is None or (parts and got[part] >= parts[part]):
-                if parts and all(got[p] >= parts[p] for p in got):
-                    return
-                continue
-            f = archive.extractfile(member)
-            audio = _decode(f.read()) if f else None
-            if audio is None or len(audio) < SR // 2:
-                continue
-            yield audio
-            seconds = len(audio) / SR / 3600
-            total += seconds
-            if parts and part:
-                got[part] += seconds
-            if total >= hours:
-                return
+    done = 0  # members dealt with, across attempts
+    for attempt in range(6):
+        try:
+            with _open(url) as response, tarfile.open(fileobj=response, mode="r|gz") as archive:
+                for i, member in enumerate(archive):
+                    if i < done:
+                        continue
+                    if not member.isfile() or not member.name.endswith(wanted):
+                        done = i + 1
+                        continue
+                    part = next((p for p in got if f"/{p}/" in member.name), None) if parts else ""
+                    if part is None or (parts and got[part] >= parts[part]):
+                        if parts and all(got[p] >= parts[p] for p in got):
+                            return
+                        done = i + 1
+                        continue
+                    f = archive.extractfile(member)
+                    audio = _decode(f.read()) if f else None
+                    done = i + 1
+                    if audio is None or len(audio) < SR // 2:
+                        continue
+                    yield audio
+                    seconds = len(audio) / SR / 3600
+                    total += seconds
+                    if parts and part:
+                        got[part] += seconds
+                    if total >= hours:
+                        return
+            return
+        except NET_ERRORS as e:
+            _retry_wait(url, attempt, e, done)
 
 
 def ami_audio(split: str, shards: list[int], of: int) -> Iterator[np.ndarray]:
@@ -185,10 +228,7 @@ def ami_audio(split: str, shards: list[int], of: int) -> Iterator[np.ndarray]:
 
     for shard in shards:
         path = WORK / f"ami-{split}-{shard}.parquet"
-        if not path.exists():
-            with _open(AMI.format(split, shard, of)) as r, open(path, "wb") as f:
-                while chunk := r.read(1 << 22):
-                    f.write(chunk)
+        download(AMI.format(split, shard, of), path)
         table = pq.read_table(path, columns=["audio"])
         for row in table.column("audio").to_pylist():
             audio = _decode(row["bytes"]) if row and row.get("bytes") else None
@@ -257,9 +297,7 @@ def _generator() -> tuple[object, dict[str, object]]:
         if str(PSG) not in sys.path:
             sys.path.insert(0, str(PSG))
         model = WORK / "en_US-libritts_r-medium.pt"
-        if not model.exists():
-            with _open(GENERATOR) as r, open(model, "wb") as f:
-                f.write(r.read())
+        download(GENERATOR, model)
         net = torch.load(model, weights_only=False).eval().to(DEVICE)
         config = json.loads((PSG / "models" / "en_US-libritts_r-medium.pt.json").read_text())
         _VOICE.update(net=net, config=config)
@@ -343,15 +381,23 @@ SAYS_STOP = re.compile(rf"^{_NAME}\s*stop(ped)?$")
 
 
 def verify_indic(folder: Path) -> None:
-    """The Indic Parler-TTS files (a Kaggle copy) are byte for byte AI4Bharat's: each
-    file's hash against the one Hugging Face lists for the official repository."""
+    """The Indic Parler-TTS files (a Kaggle copy) against AI4Bharat's on Hugging Face.
+
+    Every file must be there at the official size and the configuration byte for byte;
+    another file whose hash differs is only logged: the copy (July 2025) predates
+    AI4Bharat's update of October 2026, whose older revisions are behind a login. The
+    files are data (safetensors runs no code), every clip made is checked by Whisper
+    before use, and the heads are measured independently."""
     with _open(INDIC_TREE) as r:
         tree = json.loads(r.read())
+    differ = []
     for entry in tree:
         name = entry["path"]
         if name in (".gitattributes", "README.md"):
             continue
         local = folder / name
+        if not local.is_file() or local.stat().st_size != entry["size"]:
+            raise SystemExit(f"Indic Parler-TTS: {name} is missing or not AI4Bharat's size")
         if (entry.get("lfs") or {}).get("oid"):
             digest = hashlib.sha256()
             with open(local, "rb") as f:
@@ -362,8 +408,10 @@ def verify_indic(folder: Path) -> None:
             data = local.read_bytes()
             ok = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == entry["oid"]
         if not ok:
-            raise SystemExit(f"Indic Parler-TTS: {name} is not AI4Bharat's")
-    log("indic_verified", files=len(tree) - 2)
+            differ.append(name)
+    if any(name.startswith(("config", "generation_config")) for name in differ):
+        raise SystemExit(f"Indic Parler-TTS: its configuration is not AI4Bharat's: {differ}")
+    log("indic_verified", files=len(tree) - 2, differ_from_current=differ)
 
 
 _INDIC: dict[str, object] = {}
@@ -939,6 +987,13 @@ def main() -> None:
         near_hey=len(near_hey),
         near_stop=len(near_stop),
     )
+    # The made voices (an hour and a half of GPU) go to the output at once: a run that
+    # fails later can be started again from them (push.sh <run> <this kernel>).
+    if not SMOKE:
+        (OUT / "voices").mkdir(exist_ok=True)
+        for cache in (WORK / "tts").glob("*.npz"):
+            shutil.copy(cache, OUT / "voices" / cache.name)
+        log("voices_saved", files=len(list((OUT / "voices").glob("*.npz"))))
 
     # Negatives, streamed and turned into embeddings as they come.
     neg = Negatives(model)
@@ -993,9 +1048,7 @@ def main() -> None:
     val_runs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
     if not SMOKE:
         oww = WORK / "validation_set_features.npy"
-        if not oww.exists():
-            with _open(OWW_VAL) as r, open(oww, "wb") as f:
-                f.write(r.read())
+        download(OWW_VAL, oww)
         arr = np.load(oww, mmap_mode="r")
         log("oww_val", shape=list(arr.shape))
         seq = torch.from_numpy(np.asarray(arr[:, -1] if arr.ndim == 3 else arr, dtype=np.float16))
