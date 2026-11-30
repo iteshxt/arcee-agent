@@ -73,11 +73,31 @@ wakes are gone; `voice-train` is replaced by `voice-enroll`.
 - No model to download for the wake word; the VAD (1 MB) still is. The .deb grows by
   2.6 MB; numpy becomes a direct dependency (it already came with sherpa-onnx's
   users).
-- Retraining (a new phrase, more near misses, the user's false wakes) is a Kaggle run:
-  `training/wake/kaggle/dataset.sh` then `push.sh`, about TBD hours of T4.
+- Retraining for the user's own voice is local (amended 2026-12-01): `own_voice.py`
+  records sessions (52 lines read aloud, then a few minutes of ordinary talk) and
+  `tune.py` trains both heads from them, LibriSpeech test-clean and a Kaggle run's
+  made voices, in 8 minutes on a GTX 1650. A full Kaggle run (`dataset.sh`, `push.sh`)
+  needs 5-6 hours of T4, most of it downloads; two of them failed late (a dropped
+  stream, a held-out clip too long for the scene), so it is kept for a new phrase.
 - Voice match cannot stop the enrolled person's own chatter: that is the wake word
   model's job, and the not-a-request check's.
 - Revisit: a second, bigger verifier on the wake (as Google and Amazon do), and
   training on the user's kept wakes (on this machine, never uploaded).
 
-Measured (TBD).
+Measured (2026-12-01), on the user's own voice (3 recorded sessions: desk, across the
+room, a fan on), on the 30% of clips held out from training:
+
+| | Kaggle heads (w1, synthetic voices) | tuned on the user's voice |
+|---|---|---|
+| "Hey Arcee" heard | 1 of 69 | 29 of 33 |
+| "Arcee stop" heard | 18 of 42 | 13 of 13 |
+| near misses that woke it | 1 of 42 | 1 of 12 ("Hey, I see you") |
+| wakes in the user's talk | 0 in 8.9 min | 0 in 2.7 min |
+| wakes in held-out LibriSpeech | | 1 in 1.08 h |
+
+The synthetic voices alone did not carry over to the user's Indian English: w1 scored
+about 0.01 on their "Hey Arcee"s whatever the gain. The tuned hey_arcee's score peaks for
+one 80 ms step, so it runs with patience 1 at 0.6 (patience 2 at its trained 0.395 heard
+the same 29 but woke a sentence late live, on the second chance); arcee_stop's
+threshold was raised by hand from 0.22 to 0.6, between the user's stops (0.80 and up)
+and their talk (0.34 at most).
