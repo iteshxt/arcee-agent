@@ -694,6 +694,8 @@ def placed(
             flush()
     if batch_audio:
         flush()
+    if not feats:  # every clip too long for the scene
+        return torch.empty(0, FEATURES, 96), torch.empty(0)
     f = torch.cat(feats)  # n_clips * 12, 16, 96
     lab = torch.cat(labels)
     keep = lab >= 0
@@ -1103,14 +1105,20 @@ def main() -> None:
             )
         hard_neg = torch.cat(hard)
 
-        def held_out(clips: list[np.ndarray], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
-            """Held-out positives, each clip's windows grouped by clip."""
+        def held_out(
+            clips: list[np.ndarray], seed: int, head: str = name
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            """Held-out positives, each clip's windows grouped by clip. A clip too long
+            for the scene gives no windows and is left out (the count is logged)."""
             vp, ids = [], []
             for k, clip in enumerate(clips):
                 f, lab = placed(model, [clip], backgrounds, True, seed + k)
                 f = f[lab == 1]
-                vp.append(f)
-                ids.append(torch.full((len(f),), k))
+                if len(f):
+                    ids.append(torch.full((len(f),), len(vp)))
+                    vp.append(f)
+            if len(vp) < len(clips):
+                log("held_out_skipped", head=head, clips=len(clips) - len(vp))
             return torch.cat(vp), torch.cat(ids)
 
         pos_sets: PositiveSets = {"piper": held_out(val, SEED + 10_000)}
