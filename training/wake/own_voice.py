@@ -2,6 +2,7 @@
 
     uv run python training/wake/own_voice.py record desk    # read the lines shown
     uv run python training/wake/own_voice.py split desk     # cut the take into clips
+    uv run python training/wake/own_voice.py background tv  # up to 30 min of everyday sound
     uv run python training/wake/own_voice.py eval [HEADS_DIR]
     (heads from tune.py are measured on the clips tune.py held out, nothing else)
 
@@ -17,17 +18,25 @@ Everything stays on this machine (~/.cache/arcee-wake/own/<session>); nothing is
 uploaded. While recording, arceed is asked to hold the wake word (as enrolment does).
 `split <session> --file take.wav` splits a recording made elsewhere instead: pauses of at least
 1.5 s between lines, then matched to the session's lines in order.
+
+`background <session> [--minutes 30]` records the sound of an ordinary day with no wake
+word in it (the TV, a phone call, music, family talking), for the wake word to learn not
+to wake on; `--file` takes a recording made elsewhere. Only what the voice detector
+passes is kept, as the wake word never hears the rest.
 """
 
 import argparse
 import asyncio
 import json
 import random
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import wave
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -127,18 +136,10 @@ def write_wav(path: Path, audio: np.ndarray) -> None:
 # --- record ---------------------------------------------------------------------------
 
 
-def record(session: str) -> None:
-    out = folder(session)
-    out.mkdir(parents=True, exist_ok=True)
-    take = out / "take.raw"
-    if take.exists():
-        raise SystemExit(f"{out} has a take already: use another session name, or delete it")
-    todo = lines(session)
-    print(
-        f"{len(todo)} lines. Say each, then press Enter for the next "
-        "(r + Enter: that one went wrong, say it again; q + Enter: stop).\n"
-        "Leave a moment of quiet before pressing Enter. Starting in 2 s...\n"
-    )
+@contextmanager
+def recording(take: Path) -> Iterator[Callable[[], int]]:
+    """The microphone into `take` (raw 16 kHz 16-bit) while the block runs, with the wake
+    word held; yields how many samples are written so far."""
     asyncio.run(hold_wake(True))
     proc = subprocess.Popen(RECORD_COMMAND, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     assert proc.stdout is not None
@@ -159,30 +160,135 @@ def record(session: str) -> None:
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
-    marks: list[dict[str, object]] = []
     try:
-        time.sleep(2)
-        i = 0
-        start = now()
-        while i < len(todo):
-            line = todo[i]
-            answer = input(f"  {i + 1:2}/{len(todo)}  {line['text']}  ").strip().lower()
-            end = now()
-            if answer == "q":
-                break
-            if answer == "r":  # what was just said is dropped; the same line again
-                start = end
-                continue
-            marks.append({**line, "start": start, "end": end})
-            start = end
-            i += 1
+        yield now
     finally:
         proc.terminate()
         proc.wait()
         reader.join(timeout=2)
         asyncio.run(hold_wake(False))
-        (out / "marks.json").write_text(json.dumps(marks, indent=1))
+
+
+def record(session: str) -> None:
+    out = folder(session)
+    out.mkdir(parents=True, exist_ok=True)
+    take = out / "take.raw"
+    if take.exists():
+        raise SystemExit(f"{out} has a take already: use another session name, or delete it")
+    todo = lines(session)
+    print(
+        f"{len(todo)} lines. Say each, then press Enter for the next "
+        "(r + Enter: that one went wrong, say it again; q + Enter: stop).\n"
+        "Leave a moment of quiet before pressing Enter. Starting in 2 s...\n"
+    )
+    marks: list[dict[str, object]] = []
+    with recording(take) as now:
+        try:
+            take_lines(todo, marks, now)
+        finally:
+            (out / "marks.json").write_text(json.dumps(marks, indent=1))
     print(f"\n{len(marks)} lines recorded ({now() / RATE / 60:.1f} min). Next: split {session}")
+
+
+def take_lines(
+    todo: list[dict[str, str]], marks: list[dict[str, object]], now: Callable[[], int]
+) -> None:
+    """Each line shown in turn; Enter marks where it ends."""
+    time.sleep(2)
+    i = 0
+    start = now()
+    while i < len(todo):
+        line = todo[i]
+        answer = input(f"  {i + 1:2}/{len(todo)}  {line['text']}  ").strip().lower()
+        end = now()
+        if answer == "q":
+            break
+        if answer == "r":  # what was just said is dropped; the same line again
+            start = end
+            continue
+        marks.append({**line, "start": start, "end": end})
+        start = end
+        i += 1
+
+
+# --- background -----------------------------------------------------------------------
+
+
+def background(session: str, minutes: float, file: Path | None) -> None:
+    """Ordinary sound with no wake word in it, for as long as you like: the TV, a call,
+    music, family talking. Only the stretches the voice detector passes are kept (all
+    the wake word ever hears), in clips of at most a minute."""
+    out = folder(session)
+    if (out / "labels.jsonl").exists() or (out / "take.raw").exists():
+        raise SystemExit(f"{out} exists already: use another session name, or delete it")
+    out.mkdir(parents=True, exist_ok=True)
+    if file is not None:
+        audio = read_wav(file)
+    else:
+        take = out / "take.raw"
+        print(
+            f"Recording up to {minutes:g} minutes; press Enter to stop sooner. Let the room "
+            "be as it is (TV, calls, music, people talking). Nobody should say the wake "
+            "word. Arcee won't wake meanwhile.\n"
+        )
+        stop = threading.Event()
+
+        def enter() -> None:
+            try:
+                input()
+            except EOFError:  # no keyboard (run from a script): only the time limit
+                return
+            stop.set()
+
+        threading.Thread(target=enter, daemon=True).start()
+        with recording(take) as now:
+            until = time.monotonic() + minutes * 60
+            while not stop.wait(timeout=min(60.0, max(0.0, until - time.monotonic()))):
+                if time.monotonic() >= until:
+                    break
+                print(f"  {now() / RATE / 60:4.1f} min", flush=True)
+        audio = np.frombuffer(take.read_bytes(), np.int16).astype(np.float32)
+    clips = out / "clips"
+    clips.mkdir(exist_ok=True)
+    labels = []
+    for n, clip in enumerate(heard(audio)):
+        name = f"{n:03}_background.wav"
+        write_wav(clips / name, clip)
+        labels.append(
+            {
+                "file": name,
+                "kind": "background",
+                "text": f"[background] {session}",
+                "seconds": round(len(clip) / RATE, 2),
+            }
+        )
+    if not labels:  # nothing worth keeping: the name is free again
+        shutil.rmtree(out)
+        raise SystemExit("the voice detector heard nothing in it: nothing kept")
+    (out / "labels.jsonl").write_text("".join(json.dumps(x) + "\n" for x in labels))
+    kept = sum(float(x["seconds"]) for x in labels) / 60  # type: ignore[arg-type]
+    print(
+        f"\n{len(audio) / RATE / 60:.1f} min recorded, {kept:.1f} min of it sound the "
+        f"wake word would hear: {len(labels)} clips in {clips}"
+    )
+
+
+def heard(audio: np.ndarray, pad_s: float = 1.0, clip_s: float = 60.0) -> list[np.ndarray]:
+    """The stretches the voice detector passes (with a second either side, as the
+    listener keeps context), joined and cut into clips of at most `clip_s`."""
+    pad = int(pad_s * RATE)
+    spans: list[list[int]] = []
+    for a, b in speech(audio):
+        a, b = max(0, a - pad), min(len(audio), b + pad)
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    kept = np.concatenate([audio[a:b] for a, b in spans]) if spans else audio[:0]
+    step = int(clip_s * RATE)
+    return [
+        kept[i : i + step] for i in range(0, len(kept), step) if len(kept[i : i + step]) > 2 * RATE
+    ]
 
 
 # --- split ----------------------------------------------------------------------------
@@ -302,6 +408,7 @@ def evaluate(heads: Path | None) -> None:
         only, talk_from = set(held["clips"]), float(held["talk_from"])
     want = {"hey": "hey_arcee", "stop": "arcee_stop"}
     talk_seconds, talk_fired = 0.0, []
+    bg_seconds, bg_fired = 0.0, []
     missed, fired = [], []
     counts = {k: [0, 0] for k in ("hey", "stop", "near")}
     for labels in sorted(ROOT.glob("*/labels.jsonl")):
@@ -310,7 +417,7 @@ def evaluate(heads: Path | None) -> None:
             x = json.loads(line)
             if (
                 only is not None
-                and x["kind"] != "talk"
+                and x["kind"] != "talk"  # talk: its last part was held out
                 and f"{session.name}/{x['file']}" not in only
             ):
                 continue
@@ -323,6 +430,10 @@ def evaluate(heads: Path | None) -> None:
             if x["kind"] == "talk":
                 talk_seconds += len(audio) / RATE
                 talk_fired += [f"{where} at {h.seconds:.1f}s {h.phrase}" for h in heard]
+                continue
+            if x["kind"] == "background":
+                bg_seconds += len(audio) / RATE
+                bg_fired += [f"{where} at {h.seconds:.1f}s {h.phrase}" for h in heard]
                 continue
             counts[x["kind"]][1] += 1
             if x["kind"] in want:
@@ -344,9 +455,12 @@ def evaluate(heads: Path | None) -> None:
         "near_misses_that_woke": f"{counts['near'][0]}/{counts['near'][1]}",
         "talk_minutes": round(talk_seconds / 60, 1),
         "wakes_in_talk": len(talk_fired),
+        "background_minutes": round(bg_seconds / 60, 1),
+        "wakes_in_background": len(bg_fired),
         "missed": missed,
         "woke_on_near_miss": fired,
         "woke_in_talk": talk_fired,
+        "woke_in_background": bg_fired,
     }
     print(json.dumps(report, indent=1))
 
@@ -360,6 +474,10 @@ def main() -> None:
     cut = sub.add_parser("split", help="cut a session's take into clips")
     cut.add_argument("session")
     cut.add_argument("--file", type=Path, help="a 16 kHz mono WAV recorded elsewhere")
+    bg = sub.add_parser("background", help="record everyday sound with no wake word in it")
+    bg.add_argument("session")
+    bg.add_argument("--minutes", type=float, default=30, help="at most this long (30)")
+    bg.add_argument("--file", type=Path, help="a 16 kHz mono WAV recorded elsewhere")
     ev = sub.add_parser("eval", help="how the wake word does on every session's clips")
     ev.add_argument("heads", type=Path, nargs="?", help="a folder of heads (default: installed)")
     args = parser.parse_args()
@@ -370,6 +488,8 @@ def main() -> None:
         record(args.session)
     elif args.command == "split":
         split(args.session, args.file)
+    elif args.command == "background":
+        background(args.session, args.minutes, args.file)
     else:
         evaluate(args.heads)
 
