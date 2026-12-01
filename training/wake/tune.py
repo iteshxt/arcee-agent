@@ -9,6 +9,8 @@ Reads only what is already here:
 - your sessions (own_voice.py record + split, ~/.cache/arcee-wake/own): 30% of each
   kind of clip, and the last 30% of each stretch of talk, are held out and never
   trained on (OUT/heldout.json lists them, for `own_voice.py eval OUT`);
+- your background recordings (own_voice.py background): what it must not wake on, and
+  the sound of your rooms behind the wake words; the last 30% of each is held out;
 - LibriSpeech test-clean (~/.cache/arcee-wake/data/libri_test_clean.npz): people
   talking, what the heads must not wake on; some speakers kept back to measure;
 - optionally a Kaggle run's made voices (--voices: Indian English and Piper voices,
@@ -74,18 +76,28 @@ def words(text: str) -> str:
 PURE = {"hey": {"hey arcee", "hey rc"}, "stop": {"arcee stop", "rc stop"}}
 
 
-def own_clips() -> tuple[
-    dict[str, list[tuple[str, np.ndarray]]], list[str], list[np.ndarray], list[np.ndarray]
-]:
+Clips = dict[str, list[tuple[str, np.ndarray]]]
+Sound = list[np.ndarray]
+
+
+def own_clips() -> tuple[Clips, list[str], Sound, Sound, Sound, Sound]:
     """Your clips by use: train_hey, train_stop, train_near and the held-out ones; the
-    held-out names; talk to train on and talk held out."""
+    held-out names; talk to train on and talk held out; background likewise."""
     by_kind: dict[str, list[tuple[str, dict[str, object]]]] = {}
-    talk_train, talk_val = [], []
+    talk_train, talk_val, bg_train, bg_val = [], [], [], []
+    held: list[str] = []
     for labels in sorted(OWN.glob("*/labels.jsonl")):
         session = labels.parent
-        for line in labels.read_text().splitlines():
-            x = json.loads(line)
+        rows = [json.loads(line) for line in labels.read_text().splitlines()]
+        bg = sorted(x["file"] for x in rows if x["kind"] == "background")
+        bg_held = set(bg[len(bg) - round(len(bg) * HELD) :]) if len(bg) > 1 else set()
+        for x in rows:
             name = f"{session.name}/{x['file']}"
+            if x["kind"] == "background":  # the recording's last 30%, whole clips
+                audio = read_wav(session / "clips" / x["file"])
+                (bg_val if x["file"] in bg_held else bg_train).append(audio)
+                held += [name] if x["file"] in bg_held else []
+                continue
             if x["kind"] == "talk":
                 audio = read_wav(session / "clips" / x["file"])
                 cut = int(len(audio) * (1 - HELD))
@@ -100,8 +112,7 @@ def own_clips() -> tuple[
             by_kind.setdefault(kind, []).append((name, x))
     if not by_kind.get("hey"):
         raise SystemExit(f"no clips in {OWN}: record and split a session first (own_voice.py)")
-    clips: dict[str, list[tuple[str, np.ndarray]]] = {}
-    held: list[str] = []
+    clips: Clips = {}
     for kind, items in by_kind.items():
         items = sorted(items, key=lambda i: i[0])
         random.Random(kind).shuffle(items)
@@ -112,7 +123,7 @@ def own_clips() -> tuple[
                 (name, read_wav(OWN / name.split("/")[0] / "clips" / name.split("/")[1]))
                 for name, _ in part
             ]
-    return clips, sorted(held), talk_train, talk_val
+    return clips, sorted(held), talk_train, talk_val, bg_train, bg_val
 
 
 def libri(hours_train: float, hours_val: float) -> tuple[list[np.ndarray], list[np.ndarray]]:
@@ -176,11 +187,12 @@ def main() -> None:
     whole = model.embeddings  # in smaller pieces than on Kaggle's T4: a 4 GB GPU is enough
     model.embeddings = lambda audio, batch=512: whole(audio, batch=batch)  # type: ignore[method-assign]
     T.log("device", device=T.DEVICE)
-    own, held, talk_train, talk_val = own_clips()
+    own, held, talk_train, talk_val, bg_train, bg_val = own_clips()
     T.log(
         "own",
         **{k: len(v) for k, v in own.items()},
         talk_minutes=round(sum(map(len, talk_train + talk_val)) / SR / 60, 1),
+        background_minutes=round(sum(map(len, bg_train + bg_val)) / SR / 60, 1),
     )
     (args.out / "heldout.json").write_text(
         json.dumps({"clips": held, "talk_from": 1 - HELD}, indent=1)
@@ -192,7 +204,8 @@ def main() -> None:
     neg = T.Negatives(model)
     neg.add("libri", iter(lib_train), keep_audio=1.0)
     neg.add("own_talk", iter(talk_train), keep_audio=1.0)
-    pool = lib_train + talk_train
+    neg.add("own_background", iter(bg_train), keep_audio=2.0)  # also behind the wake words
+    pool = lib_train + talk_train + bg_train
     neg.add("crowd", (T.crowd(pool, 30.0, rng) for _ in range(20)), keep_audio=1.0)
     neg.add("humming", (T.hum(30.0, rng) for _ in range(10)), keep_audio=1.0)
     bg = [a for clips in neg.audio.values() for a in clips if len(a) > SR]
@@ -200,6 +213,7 @@ def main() -> None:
     val = T.Negatives(model)
     val.add("libri_val", iter(lib_val))
     val.add("own_talk_val", iter(talk_val))
+    val.add("own_background_val", iter(bg_val))
     val_runs = {s: val.flat([s]) for s in val.runs}
     T.log("negatives_ready", minutes=round((time.time() - start) / 60, 1))
 
